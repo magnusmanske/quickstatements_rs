@@ -557,6 +557,10 @@ impl QuickStatementsBot {
 
         // For ADD_FORM: extract new form ID from the API response
         if command_type == "form" && command_action == "create" {
+            if let Some(q) = command.json["item"].as_str() {
+                // Like PHP: keep LAST pointing at the parent lexeme
+                self.last_state.last = Some(q.to_string());
+            }
             if let Some(form_id) = res["form"]["id"].as_str() {
                 self.last_state.last_form = Some(form_id.to_string());
                 self.log(format!("[reset_entities] LAST_FORM = {}", form_id));
@@ -565,18 +569,23 @@ impl QuickStatementsBot {
 
         // For ADD_SENSE: extract new sense ID from the API response
         if command_type == "sense" && command_action == "create" {
+            if let Some(q) = command.json["item"].as_str() {
+                self.last_state.last = Some(q.to_string());
+            }
             if let Some(sense_id) = res["sense"]["id"].as_str() {
                 self.last_state.last_sense = Some(sense_id.to_string());
                 self.log(format!("[reset_entities] LAST_SENSE = {}", sense_id));
             }
         }
 
-        // Update LAST from command's item field, but only if it's a concrete entity ID.
-        let has_concrete_item = if let Some(q) = command.json["item"].as_str() {
+        // Commands on a concrete entity invalidate its cache and pin the
+        // revision the edit produced. Only CREATE changes LAST: an add/remove
+        // on an existing item (e.g. "Q1 P1 LAST" with sources) must leave LAST
+        // pointing at the item that was created earlier in the batch.
+        if let Some(q) = command.json["item"].as_str() {
             let upper = q.to_uppercase();
             if !matches!(upper.as_str(), "LAST" | "LAST_FORM" | "LAST_SENSE") {
                 self.log("[reset_entities] Start".to_string());
-                self.last_state.last = Some(q.to_string());
                 let cache_key = Self::cache_key(q);
                 self.entities.remove_entity(cache_key);
                 if let Some(revision_id) = res["pageinfo"]["lastrevid"].as_u64() {
@@ -586,28 +595,18 @@ impl QuickStatementsBot {
                     self.entity_revision.truncate(5); // Keep only the last 5 around to save RAM
                 }
                 self.log("[reset_entities] End".to_string());
-                true
-            } else {
-                false
             }
-        } else {
-            false
-        };
+        }
 
         // Cache the full entity from the API response (e.g. wbeditentity).
-        // Even when a concrete item was already processed above, the response
-        // may carry a richer entity JSON that we still want to cache.
+        // The entity in a CREATE response is the new item, which becomes LAST.
         match &res["entity"] {
             serde_json::Value::Null => {}
             entity_json => {
                 if let Some(q) = wikibase::entity_diff::EntityDiff::get_entity_id(entity_json) {
-                    // Don't overwrite LAST from entity response if we already set it
-                    // from the command, unless the entity ID actually changed.
-                    if !has_concrete_item {
-                        self.last_state.last = Some(q.to_owned());
-                    }
-                    // CREATE / CREATE_LEXEME: clear LAST_FORM and LAST_SENSE
                     if command_action == "create" && !matches!(command_type, "form" | "sense") {
+                        // CREATE / CREATE_LEXEME / CREATE_PROPERTY: LAST is the new entity
+                        self.last_state.last = Some(q.to_owned());
                         self.last_state.last_form = None;
                         self.last_state.last_sense = None;
                     }
@@ -912,10 +911,12 @@ mod tests {
     }
 
     // Editing a form/sense makes the cached parent lexeme's claims stale, so it
-    // must be dropped; forms/senses themselves cannot be cached.
+    // must be dropped; forms/senses themselves cannot be cached. LAST must not
+    // move to the edited sub-entity.
     #[test]
     fn reset_entities_invalidates_parent_lexeme_for_sub_entity() {
         let mut bot = test_bot();
+        bot.last_state.last = Some("L99".to_string());
         bot.entities
             .set_entity_from_json(&test_lexeme_json())
             .unwrap();
@@ -926,9 +927,54 @@ mod tests {
         );
         bot.reset_entities(&json!({"success":1,"pageinfo":{"lastrevid":42}}), &command);
 
-        assert_eq!(bot.last_state.last, Some("L1-S1".to_string()));
+        assert_eq!(bot.last_state.last, Some("L99".to_string()));
         assert!(!bot.entities.has_entity("L1"));
         assert_eq!(bot.entity_revision.front(), Some(&("L1".to_string(), 42)));
+    }
+
+    #[test]
+    fn reset_entities_add_form_keeps_last_on_lexeme() {
+        let mut bot = test_bot();
+        let command = QuickStatementsCommand::new_from_json(&json!({
+            "action":"create","type":"form","item":"L1"
+        }));
+        let res = json!({"success":1,"form":{"id":"L1-F2"}});
+
+        bot.reset_entities(&res, &command);
+
+        assert_eq!(bot.last_state.last, Some("L1".to_string()));
+        assert_eq!(bot.last_state.last_form, Some("L1-F2".to_string()));
+    }
+
+    // A statement on an existing item that uses LAST as its value, plus a
+    // sources sub-command, must resolve LAST to the created item in both
+    // steps (issue #4).
+    #[test]
+    fn add_statement_with_sources_keeps_last_for_subcommands() {
+        let mut bot = test_bot();
+        bot.last_state.last = Some("Q142312910".to_string());
+
+        let mut statement = QuickStatementsCommand::new_from_json(&json!({
+            "action":"add","what":"statement","item":"Q1339","property":"P3373",
+            "datavalue":{"type":"wikibase-entityid","value":{"id":"LAST"}}
+        }));
+        statement
+            .insert_last_item_into_sources_and_qualifiers(&bot.last_state)
+            .unwrap();
+        assert_eq!(statement.json["datavalue"]["value"]["id"], "Q142312910");
+
+        bot.reset_entities(&json!({"success":1,"pageinfo":{"lastrevid":1}}), &statement);
+        assert_eq!(bot.last_state.last.as_deref(), Some("Q142312910"));
+
+        let mut sources = QuickStatementsCommand::new_from_json(&json!({
+            "action":"add","what":"sources","item":"Q1339","property":"P3373",
+            "datavalue":{"type":"wikibase-entityid","value":{"id":"LAST"}},
+            "sources":[{"prop":"P248","value":{"type":"wikibase-entityid","value":{"id":"Q36578"}}}]
+        }));
+        sources
+            .insert_last_item_into_sources_and_qualifiers(&bot.last_state)
+            .unwrap();
+        assert_eq!(sources.json["datavalue"]["value"]["id"], "Q142312910");
     }
 
     #[test]
@@ -951,8 +997,29 @@ mod tests {
     }
 
     #[test]
-    fn check_run_action_result_success_updates_last_state() {
+    fn check_run_action_result_create_updates_last_state() {
         let mut bot = test_bot();
+        let mut command =
+            QuickStatementsCommand::new_from_json(&json!({"action":"create","type":"item"}));
+        let res = json!({
+            "success":1,
+            "entity":{"type":"item","id":"Q5","labels":{},"descriptions":{},"aliases":{},"claims":{}},
+            "pageinfo":{"lastrevid":123}
+        });
+
+        let result = bot.check_run_action_result(res, &HashMap::new(), &mut command);
+
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(bot.last_state.last, Some("Q5".to_string()));
+    }
+
+    // Adding a statement to an existing item must not move LAST. Otherwise a
+    // following sources command resolves its "LAST" datavalue to the subject
+    // item instead of the item created earlier in the batch.
+    #[test]
+    fn check_run_action_result_add_does_not_change_last() {
+        let mut bot = test_bot();
+        bot.last_state.last = Some("Q999".to_string());
         let mut command = QuickStatementsCommand::new_from_json(
             &json!({"action":"add","what":"statement","item":"Q5"}),
         );
@@ -961,15 +1028,15 @@ mod tests {
         let result = bot.check_run_action_result(res, &HashMap::new(), &mut command);
 
         assert_eq!(result.unwrap(), None);
-        assert_eq!(bot.last_state.last, Some("Q5".to_string()));
-        assert_eq!(bot.entity_revision.front(), Some(&("Q5".to_string(), 123)));
+        assert_eq!(bot.last_state.last, Some("Q999".to_string()));
     }
 
-    // "Already exists" API errors are logically a success and must update LAST
-    // like one, or a following LAST command works on the wrong entity
+    // "Already exists" API errors are logically a success, but must not move
+    // LAST either.
     #[test]
     fn check_run_action_result_existing_qualifier_updates_last_state() {
         let mut bot = test_bot();
+        bot.last_state.last = Some("Q999".to_string());
         let mut command = QuickStatementsCommand::new_from_json(
             &json!({"action":"add","what":"qualifier","item":"Q123"}),
         );
@@ -979,12 +1046,13 @@ mod tests {
         let result = bot.check_run_action_result(res, &HashMap::new(), &mut command);
 
         assert_eq!(result.unwrap(), None);
-        assert_eq!(bot.last_state.last, Some("Q123".to_string()));
+        assert_eq!(bot.last_state.last, Some("Q999".to_string()));
     }
 
     #[test]
     fn check_run_action_result_existing_reference_updates_last_state() {
         let mut bot = test_bot();
+        bot.last_state.last = Some("Q999".to_string());
         let mut command = QuickStatementsCommand::new_from_json(
             &json!({"action":"add","what":"sources","item":"Q123"}),
         );
@@ -994,7 +1062,7 @@ mod tests {
         let result = bot.check_run_action_result(res, &HashMap::new(), &mut command);
 
         assert_eq!(result.unwrap(), None);
-        assert_eq!(bot.last_state.last, Some("Q123".to_string()));
+        assert_eq!(bot.last_state.last, Some("Q999".to_string()));
     }
 
     #[test]
