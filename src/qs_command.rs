@@ -302,6 +302,18 @@ impl QuickStatementsCommand {
         )
     }
 
+    fn action_remove_alias(&self, item: &wikibase::Entity) -> Result<Value, String> {
+        let language = self.json["language"]
+            .as_str()
+            .ok_or("Can't find language".to_string())?;
+        let text = self.json["value"]
+            .as_str()
+            .ok_or("Can't find text (=value)".to_string())?;
+        Ok(
+            json!({"action":"wbsetaliases","id":self.get_prefixed_id(item.id()),"language":language,"remove":text}),
+        )
+    }
+
     fn action_add_qualifier(&self, item: &wikibase::Entity) -> Result<Value, String> {
         let statement_id = match self.get_statement_id(item)? {
             Some(id) => id,
@@ -618,6 +630,7 @@ impl QuickStatementsCommand {
                 self.action_remove_statement(statement_id)
             }
             Some("sitelink") => self.action_remove_sitelink(item),
+            Some("alias") => self.action_remove_alias(item),
             other => Err(format!("Bad 'what': '{:?}'", other)),
         }
     }
@@ -924,6 +937,22 @@ mod tests {
                 "id":"Q12345",
                 "language":"it",
                 "add":"Dummy text",
+            }))
+        );
+    }
+
+    #[test]
+    fn action_remove_alias() {
+        let c = QuickStatementsCommand::new_from_json(
+            &json!({"language":"it","value":"test alias 1|test alias 2"}),
+        );
+        assert_eq!(
+            c.action_remove_alias(&empty_test_item()),
+            Ok(json!({
+                "action":"wbsetaliases",
+                "id":"Q12345",
+                "language":"it",
+                "remove":"test alias 1|test alias 2",
             }))
         );
     }
@@ -1245,6 +1274,17 @@ mod tests {
         let result = c.action_to_execute(&Some(item));
         assert!(result.is_ok());
         assert_eq!(result.unwrap()["action"], "wbsetaliases");
+    }
+
+    #[test]
+    fn action_to_execute_remove_alias() {
+        let mut c = QuickStatementsCommand::new_from_json(
+            &json!({"action":"remove","what":"alias","language":"en","value":"Test Alias"}),
+        );
+        let item = empty_test_item();
+        let result = c.action_to_execute(&Some(item)).unwrap();
+        assert_eq!(result["action"], "wbsetaliases");
+        assert_eq!(result["remove"], "Test Alias");
     }
 
     #[test]

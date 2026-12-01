@@ -1413,13 +1413,18 @@ impl QuickStatementsParser {
             },
             CommandType::SetAlias => match &merge_command.locale_string {
                 Some(s) => {
-                    if cd["aliases"][s.language()].is_array() {
-                        cd["aliases"][s.language()]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(json!(s));
-                    } else {
-                        cd["aliases"][s.language()] = json!([s]);
+                    // `wbsetaliases` treats "|" as a separator when adding
+                    // aliases; the create data needs one entry per alias.
+                    for value in s.value().split('|').filter(|v| !v.is_empty()) {
+                        let alias = LocaleString::new(s.language(), value);
+                        if cd["aliases"][s.language()].is_array() {
+                            cd["aliases"][s.language()]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(alias));
+                        } else {
+                            cd["aliases"][s.language()] = json!([alias]);
+                        }
                     }
                     true
                 }
@@ -1880,6 +1885,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parse_remove_alias() {
+        let command = "-Q123\tAit\t\"test alias\"";
+        let qsp = QuickStatementsParser::new_from_line(command, None)
+            .await
+            .unwrap();
+        assert_eq!(qsp.command, CommandType::SetAlias);
+        assert_eq!(qsp.modifier, Some(CommandModifier::Remove));
+        assert_eq!(qsp.item, Some(item1()));
+        let json = qsp.to_json().unwrap();
+        assert_eq!(json[0]["action"], "remove");
+        assert_eq!(json[0]["what"], "alias");
+        assert_eq!(json[0]["value"], "test alias");
+    }
+
+    #[tokio::test]
     async fn parse_set_sitelink() {
         let command = "Q123\tSenwiki\t\"Test Page\"";
         let qsp = QuickStatementsParser::new_from_line(command, None)
@@ -2313,6 +2333,26 @@ mod tests {
         assert_eq!(commands.len(), 1);
         let data = commands[0].create_data.as_ref().unwrap();
         assert_eq!(data["sitelinks"]["enwiki"]["title"], "Page");
+    }
+
+    #[tokio::test]
+    async fn compress_create_with_pipe_separated_aliases() {
+        let mut commands = vec![
+            QuickStatementsParser::new_from_line("CREATE", None)
+                .await
+                .unwrap(),
+            QuickStatementsParser::new_from_line("LAST\tAen\t\"alias 1|alias 2|alias 3\"", None)
+                .await
+                .unwrap(),
+        ];
+        QuickStatementsParser::compress(&mut commands);
+        assert_eq!(commands.len(), 1);
+        let aliases = commands[0].create_data.as_ref().unwrap()["aliases"]["en"]
+            .as_array()
+            .unwrap();
+        assert_eq!(aliases.len(), 3);
+        assert_eq!(aliases[0]["value"], "alias 1");
+        assert_eq!(aliases[2]["value"], "alias 3");
     }
 
     #[tokio::test]
