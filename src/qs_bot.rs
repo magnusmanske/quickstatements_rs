@@ -169,6 +169,7 @@ impl QuickStatementsBot {
             params.insert(k.clone(), value.to_string());
         }
         self.add_summary(&mut params, command);
+        params.insert("bot".to_string(), "1".to_string());
 
         // Actually execute the API call
         let mut mw_api = self.mw_api.to_owned().ok_or(QsError::NoMwApi)?;
@@ -670,6 +671,10 @@ impl QuickStatementsBot {
             params.insert(k.clone(), value.to_string());
         }
         self.add_summary(&mut params, command);
+        // Bots pass bot=1 so their edits do not flood watchlists. For users
+        // without the bot flag MediaWiki ignores it, so this is safe to send
+        // unconditionally.
+        params.insert("bot".to_string(), "1".to_string());
         self.log("[run_action] Summary added".to_string());
 
         let mut mw_api = self.mw_api.to_owned().ok_or(QsError::NoMwApi)?;
