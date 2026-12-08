@@ -25,6 +25,12 @@ const CONSECUTIVE_COMMAND_ERROR_WARN_EVERY: u32 = 5;
 const THROTTLE_BACKOFF_MIN_MS: u64 = 5_000;
 const THROTTLE_BACKOFF_MAX_MS: u64 = 60_000;
 
+/// MediaWiki `maxlag` retry limit for write requests. Lag is transient, so
+/// allow many attempts before giving up; otherwise a lag spike fails the
+/// batch with "[MAXLAG]". Shared by the background bot and the
+/// browser-driven single-command runner.
+pub const MAXLAG_RETRY_ATTEMPTS: u64 = 1000;
+
 #[derive(Debug, Clone)]
 pub struct QuickStatementsBot {
     batch_id: Option<i64>,
@@ -104,7 +110,7 @@ impl QuickStatementsBot {
                 // THROTTLE_BACKOFF_*), not with a fixed delay in the API layer.
                 mw_api.set_edit_delay(None);
                 mw_api.set_maxlag(config.maxlag_s());
-                mw_api.set_max_retry_attempts(1000);
+                mw_api.set_max_retry_attempts(MAXLAG_RETRY_ATTEMPTS);
                 config.set_bot_api_auth(&mut mw_api, batch_id).await?;
                 self.mw_api = Some(mw_api);
             }

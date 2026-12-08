@@ -512,6 +512,9 @@ impl Call {
         api.set_oauth(Some(oauth.api_params(&user.token)));
         api.set_maxlag(self.qs().maxlag_s());
         api.set_edit_delay(None);
+        // Same tolerance as the background bot: a command must not fail just
+        // because Wikidata is briefly lagged (issue #218).
+        api.set_max_retry_attempts(crate::qs_bot::MAXLAG_RETRY_ATTEMPTS);
 
         let (command, last) =
             single_command::run(self.state.qs.clone(), api, user.id, command, last).await;
