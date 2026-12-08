@@ -14,7 +14,6 @@ use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum_extra::extract::cookie::PrivateCookieJar;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use wikimisc::mediawiki::api::Api;
 
 /// Most batches `get_batches_info` returns at once
 const MAX_BATCHES: u64 = 1000;
@@ -262,7 +261,7 @@ impl Call {
             .get_api_url(batch.id)
             .await
             .ok_or_else(|| format!("No API for batch #{}", batch.id))?;
-        let mut api = Api::new(api_url).await.map_err(QsError::from)?;
+        let mut api = crate::new_api(api_url).await.map_err(QsError::from)?;
         if QuickStatements::is_user_blocked(&mut api, &owner).await? {
             qs.set_batch_status("BLOCKED", "", batch.id, batch.user)
                 .await;
@@ -509,7 +508,7 @@ impl Call {
         };
 
         let api_url = self.qs().get_api_for_site(&site).unwrap_or_default();
-        let mut api = Api::new(api_url).await.map_err(QsError::from)?;
+        let mut api = crate::new_api(api_url).await.map_err(QsError::from)?;
         api.set_oauth(Some(oauth.api_params(&user.token)));
         api.set_maxlag(self.qs().maxlag_s());
         api.set_edit_delay(None);

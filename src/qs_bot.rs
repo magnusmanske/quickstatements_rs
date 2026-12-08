@@ -41,6 +41,8 @@ pub struct QuickStatementsBot {
     min_delay_ms: u64,
     entity_revision: VecDeque<(String, usize)>,
     consecutive_command_errors: u32,
+    /// The CSRF token, fetched once per batch (see `edit_token`)
+    edit_token: Option<String>,
 }
 
 impl QuickStatementsBot {
@@ -59,6 +61,7 @@ impl QuickStatementsBot {
             min_delay_ms,
             entity_revision: VecDeque::new(),
             consecutive_command_errors: 0,
+            edit_token: None,
         }
     }
 
@@ -96,7 +99,7 @@ impl QuickStatementsBot {
         self.last_state = config.get_last_state_from_batch(batch_id).await;
         match config.get_api_url(batch_id).await {
             Some(url) => {
-                let mut mw_api = wikimisc::mediawiki::api::Api::new(url).await?;
+                let mut mw_api = crate::new_api(url).await?;
                 // Edit pacing is done adaptively by this bot (see
                 // THROTTLE_BACKOFF_*), not with a fixed delay in the API layer.
                 mw_api.set_edit_delay(None);
@@ -173,7 +176,8 @@ impl QuickStatementsBot {
 
         // Actually execute the API call
         let mut mw_api = self.mw_api.to_owned().ok_or(QsError::NoMwApi)?;
-        params.insert("token".to_string(), mw_api.get_edit_token().await?);
+        let token = self.edit_token(&mut mw_api).await?;
+        params.insert("token".to_string(), token);
 
         let response = match mw_api.post_query_api_json_mut(&params).await {
             Ok(json) => json,
@@ -652,6 +656,19 @@ impl QuickStatementsBot {
         params.insert("summary".to_string(), new_summary);
     }
 
+    /// The CSRF token to send with edits, fetched once per batch: MediaWiki
+    /// ties it to the session, not to a single edit. Fetching one for every
+    /// command (and every retry) would add a third again to the requests each
+    /// edit costs, which matter under Wikimedia's API rate limits.
+    async fn edit_token(&mut self, mw_api: &mut wikimisc::mediawiki::api::Api) -> QsResult<String> {
+        if let Some(token) = &self.edit_token {
+            return Ok(token.clone());
+        }
+        let token = mw_api.get_edit_token().await?;
+        self.edit_token = Some(token.clone());
+        Ok(token)
+    }
+
     async fn run_action(&mut self, j: Value, command: &mut QuickStatementsCommand) -> QsResult<()> {
         if !j["already_done"].is_null() {
             return Ok(());
@@ -684,7 +701,8 @@ impl QuickStatementsBot {
         let mut json_retries = 0usize;
         let mut throttle_retries = 0usize;
         loop {
-            params.insert("token".to_string(), mw_api.get_edit_token().await?);
+            let token = self.edit_token(&mut mw_api).await?;
+            params.insert("token".to_string(), token);
 
             self.log("[run_action] Pre  post_query_api_json_mut".to_string());
             let res = match mw_api.post_query_api_json_mut(&params).await {
@@ -783,6 +801,12 @@ impl QuickStatementsBot {
                         sleep_ms
                     );
                     return Ok(Some(Duration::from_millis(sleep_ms)));
+                }
+                // The session (and with it the cached CSRF token) is gone:
+                // fetch a new token and retry the edit.
+                if matches!(error_code, "badtoken" | "notoken") {
+                    self.edit_token = None;
+                    return Ok(Some(Duration::ZERO));
                 }
                 if let Some(arr) = res["error"]["messages"].as_array() {
                     let throttled = arr.iter().any(|a| {
@@ -1161,5 +1185,66 @@ mod tests {
             result.unwrap(),
             Some(Duration::from_millis(THROTTLE_BACKOFF_MIN_MS))
         );
+    }
+
+    // A rejected CSRF token must be fetched again, not retried as is
+    #[test]
+    fn check_run_action_result_badtoken_drops_the_cached_token() {
+        let mut bot = test_bot();
+        bot.edit_token = Some("stale".to_string());
+        let mut command = QuickStatementsCommand::new_from_json(&json!({"item":"Q123"}));
+        let res = json!({"error":{"code":"badtoken","info":"Invalid CSRF token."}});
+
+        let result = bot.check_run_action_result(res, &HashMap::new(), &mut command);
+
+        assert_eq!(result.unwrap(), Some(Duration::ZERO));
+        assert_eq!(bot.edit_token, None);
+    }
+
+    // Fetching a token per edit would add a request per command to the API
+    // load; it is cached for the batch, and only a rejection drops it
+    #[tokio::test]
+    async fn edit_token_is_fetched_once_per_batch() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let siteinfo: Value =
+            serde_json::from_str(include_str!("../test_data/siteinfo_wikidata.json")).unwrap();
+        Mock::given(method("GET"))
+            .and(query_param("meta", "siteinfo"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&siteinfo))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("meta", "tokens"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "batchcomplete": "",
+                "query": {"tokens": {"csrftoken": "+\\"}}
+            })))
+            .mount(&server)
+            .await;
+        let mut api = crate::new_api(&format!("{}/w/api.php", server.uri()))
+            .await
+            .unwrap();
+        let mut bot = test_bot();
+
+        assert_eq!(bot.edit_token(&mut api).await.unwrap(), "+\\");
+        assert_eq!(bot.edit_token(&mut api).await.unwrap(), "+\\");
+        bot.edit_token = None;
+        assert_eq!(bot.edit_token(&mut api).await.unwrap(), "+\\");
+
+        let token_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request
+                    .url
+                    .query()
+                    .is_some_and(|query| query.contains("meta=tokens"))
+            })
+            .count();
+        assert_eq!(token_requests, 2);
     }
 }

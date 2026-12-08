@@ -266,7 +266,7 @@ async fn get_commands(
 
 async fn command_parse() {
     let stdin = io::stdin();
-    let api = wikimisc::mediawiki::api::Api::new("https://commons.wikimedia.org/w/api.php")
+    let api = quickstatements::new_api("https://commons.wikimedia.org/w/api.php")
         .await
         .unwrap();
     let mut lines = vec![];
@@ -290,7 +290,7 @@ async fn command_parse() {
 
 async fn command_validate() {
     let stdin = io::stdin();
-    let api = wikimisc::mediawiki::api::Api::new("https://commons.wikimedia.org/w/api.php")
+    let api = quickstatements::new_api("https://commons.wikimedia.org/w/api.php")
         .await
         .unwrap();
     let mut lines = vec![];
@@ -350,7 +350,7 @@ async fn command_debug_command(config_file: &str, command_id: i64) {
         .unwrap_or_else(|| panic!("No API URL for batch #{}", command.batch_id));
 
     // Set up a bot with API + auth
-    let mut mw_api = wikimisc::mediawiki::api::Api::new(api_url)
+    let mut mw_api = quickstatements::new_api(api_url)
         .await
         .unwrap_or_else(|e| panic!("Could not create API: {:?}", e));
     config
@@ -457,7 +457,7 @@ async fn command_run(site: &str) {
             let mut command = QuickStatementsCommand::new_from_json(&json_command);
 
             // Run command
-            bot.set_mw_api(wikimisc::mediawiki::api::Api::new(&api_url).await.unwrap());
+            bot.set_mw_api(quickstatements::new_api(&api_url).await.unwrap());
             //bot.set_mw_api(wikimisc::mediawiki::api::Api::new("https://test.wikidata.org/w/api.php").unwrap());
             bot.execute_command(&mut command).await.unwrap();
         }
